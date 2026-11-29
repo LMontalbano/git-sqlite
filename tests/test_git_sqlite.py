@@ -218,6 +218,49 @@ class TestCanonicalDumpLoad(unittest.TestCase):
 
             self.assertEqual(git_sqlite.dump_db_file(db_a), git_sqlite.dump_db_file(db_b))
 
+    def test_load_external_sql_with_explicit_transaction_and_journal_mode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "ext.db"
+            external_sql = (
+                "BEGIN TRANSACTION;\n"
+                "CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT);\n"
+                "INSERT INTO t VALUES (1, 'ok');\n"
+                "COMMIT;\n"
+            )
+            git_sqlite.load_sql_to_db_file(external_sql, db_path)
+            conn = sqlite3.connect(str(db_path))
+            try:
+                self.assertEqual(conn.execute("SELECT v FROM t WHERE id = 1").fetchone()[0], "ok")
+                self.assertEqual(conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+            finally:
+                conn.close()
+
+    def test_large_table_roundtrip_10k_rows(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            db1 = tmp / "large.db"
+            db2 = tmp / "large_rebuilt.db"
+
+            conn = sqlite3.connect(str(db1))
+            conn.execute("CREATE TABLE params (id INTEGER PRIMARY KEY, code TEXT, label TEXT, val REAL)")
+            conn.executemany(
+                "INSERT INTO params VALUES (?, ?, ?, ?)",
+                [(i, f"P_{i:06d}", f"Parametre {i}", i * 0.5) for i in range(1, 10001)],
+            )
+            conn.commit()
+            conn.close()
+
+            sql = git_sqlite.dump_db_file(db1)
+            git_sqlite.load_sql_to_db_file(sql, db2)
+            self.assertEqual(sql, git_sqlite.dump_db_file(db2))
+
+            conn2 = sqlite3.connect(str(db2))
+            try:
+                self.assertEqual(conn2.execute("SELECT count(*) FROM params").fetchone()[0], 10000)
+                self.assertEqual(conn2.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+            finally:
+                conn2.close()
+
 
 class TestGitFilterModeEndToEnd(unittest.TestCase):
     def _setup_repo(self, repo: Path) -> None:

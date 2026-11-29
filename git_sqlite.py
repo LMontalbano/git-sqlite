@@ -33,6 +33,10 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 SQLITE_MAGIC = b"SQLite format 3\x00"
 DUMP_HEADER = "-- git-sqlite canonical dump v1"
 CONFLICT_MARKER_RE = re.compile(rb"^(?:<{7}(?: |$)|={7}\r?$|>{7}(?: |$))", re.MULTILINE)
+EXPLICIT_TX_RE = re.compile(
+    r"^\s*BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?(?:\s+TRANSACTION)?\s*;",
+    re.IGNORECASE | re.MULTILINE,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -49,13 +53,16 @@ def format_sql_value(value: object) -> str:
     Convert a Python value returned by sqlite3 into a lossless, single-line
     SQLite SQL literal.
     """
+    t = type(value)
+    if t is str:
+        if "\n" not in value and "\r" not in value and "\x00" not in value:
+            return "'" + value.replace("'", "''") + "'"
+        return _format_sql_string(value)
+    if t is int:
+        return str(value)
     if value is None:
         return "NULL"
-    if isinstance(value, bool):
-        return "1" if value else "0"
-    if isinstance(value, int):
-        return str(value)
-    if isinstance(value, float):
+    if t is float:
         if value != value:  # NaN
             return "NULL"
         if value == float("inf"):
@@ -63,7 +70,13 @@ def format_sql_value(value: object) -> str:
         if value == float("-inf"):
             return "-9e999"
         return repr(value)
-    if isinstance(value, (bytes, bytearray, memoryview)):
+    if t is bytes:
+        return f"X'{value.hex()}'"
+    if isinstance(value, bool):
+        return "1" if value else "0"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, (bytearray, memoryview)):
         return f"X'{bytes(value).hex()}'"
     if isinstance(value, str):
         return _format_sql_string(value)
@@ -183,13 +196,22 @@ def _dump_connection(conn: sqlite3.Connection, include_sequence: bool = False) -
             order_clause = ", ".join(order_cols)
             query = f"SELECT {col_list} FROM {q_table} ORDER BY {order_clause}"
             cursor = conn.execute(query)
-            rows = cursor.fetchall()
 
-            if rows:
-                out.append("")
-                for row in rows:
-                    vals = ", ".join(format_sql_value(v) for v in row)
-                    out.append(f"INSERT INTO {q_table} ({col_list}) VALUES ({vals});")
+            prefix = f"INSERT INTO {q_table} ({col_list}) VALUES ("
+            fmt = format_sql_value
+            out_extend = out.extend
+            first_batch = True
+            while True:
+                rows = cursor.fetchmany(5000)
+                if not rows:
+                    break
+                if first_batch:
+                    out.append("")
+                    first_batch = False
+                out_extend(
+                    f"{prefix}{', '.join(fmt(v) for v in row)});"
+                    for row in rows
+                )
 
         out.append("")
 
@@ -329,6 +351,38 @@ def dump_db_bytes(db_bytes: bytes, include_sequence: bool = False) -> str:
             tmp_path.unlink(missing_ok=True)
 
 
+def _execute_sql_fast(
+    conn: sqlite3.Connection, sql_text: str, *, is_memory: bool = False
+) -> None:
+    """
+    Execute a SQL dump script inside a single transaction with fast temporary
+    build pragmas (eliminates per-INSERT fsync overhead without changing the
+    resulting database file format or safety).
+    """
+    if not sql_text.strip():
+        return
+
+    # Must be set outside any transaction so FK checks stay disabled during load
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    if not is_memory:
+        conn.execute("PRAGMA synchronous = OFF;")
+        conn.execute("PRAGMA journal_mode = MEMORY;")
+        conn.execute("PRAGMA temp_store = MEMORY;")
+        conn.execute("PRAGMA cache_size = -64000;")
+
+    if EXPLICIT_TX_RE.search(sql_text):
+        script = sql_text
+    else:
+        script = "BEGIN TRANSACTION;\n" + sql_text + "\nCOMMIT;\n"
+
+    conn.executescript(script)
+    conn.commit()
+
+    if not is_memory:
+        conn.execute("PRAGMA journal_mode = DELETE;")
+        conn.execute("PRAGMA synchronous = FULL;")
+
+
 def load_sql_to_db_file(sql_text: str, dest_path: Path) -> None:
     """
     Build a binary SQLite database at dest_path from SQL text atomically.
@@ -343,8 +397,7 @@ def load_sql_to_db_file(sql_text: str, dest_path: Path) -> None:
 
         conn = sqlite3.connect(str(tmp_path))
         try:
-            conn.executescript(sql_text)
-            conn.commit()
+            _execute_sql_fast(conn, sql_text, is_memory=False)
         finally:
             conn.close()
 
@@ -366,8 +419,7 @@ def load_sql_to_db_bytes(sql_text: str) -> bytes:
 
         conn = sqlite3.connect(str(tmp_path))
         try:
-            conn.executescript(sql_text)
-            conn.commit()
+            _execute_sql_fast(conn, sql_text, is_memory=False)
         finally:
             conn.close()
 
@@ -386,8 +438,7 @@ def canonicalize_sql(sql_text: str, include_sequence: bool = False) -> str:
         return ""
     conn = sqlite3.connect(":memory:")
     try:
-        conn.executescript(sql_text)
-        conn.commit()
+        _execute_sql_fast(conn, sql_text, is_memory=True)
         return _dump_connection(conn, include_sequence=include_sequence)
     finally:
         conn.close()
