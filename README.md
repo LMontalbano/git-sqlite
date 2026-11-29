@@ -10,7 +10,7 @@ Manage SQLite database files (`.db`, `.sqlite`, `.sqlite3`) in Git **like ordina
 - **Line-by-line diffs** in `git diff`, your IDE, and **Pull Requests / Merge Requests** (GitHub, GitLab, Bitbucket, Azure DevOps)
 - **`git blame`**, `git log -p`, `git cherry-pick`, and `git rebase` at the row and schema level
 - **Automatic conflict-free merges** when two branches edit different tables or rows
-- **Standard conflict resolution** (`<<<<<<<`, `=======`, `>>>>>>>`) in any editor or 3-way merge tool when two branches edit the exact same row—with **automatic SQL validation on `git add`** and **automatic binary `.db` rebuild on `git commit`**
+- **Standard conflict resolution** (`<<<<<<<`, `=======`, `>>>>>>>`) in any editor or 3-way merge tool when two branches edit the exact same row—with **automatic database validation before every commit and merge commit** and **automatic binary `.db` rebuild on `git commit`**
 - **Fast on large databases**: single-transaction rebuilds (~0.24 s for 100,000 rows; ~2.2 s for 450,000 rows / ~91 MB) and ~0 ms `git status` when unchanged
 - **Zero external dependencies**: single-file Python 3 standard library script (`sqlite3` built-in)—works on Windows, Linux, macOS, and CI without installing `sqlite3.exe`
 
@@ -118,7 +118,7 @@ After a fresh `git clone`, teammates run a single command once:
 python tools/git-sqlite/git_sqlite.py install --mode filter
 ```
 
-This configures `.git/config`, installs auto-hydration hooks (`post-commit`, `post-merge`, `post-checkout`), and **automatically rebuilds all tracked `.db` files into binary SQLite** on disk.
+This configures `.git/config`, installs auto-hydration hooks (`post-commit`, `post-merge`, `post-checkout`) and validation hooks (`pre-commit`, `pre-merge-commit`), and **automatically rebuilds all tracked `.db` files into binary SQLite** on disk.
 
 To make onboarding completely foolproof across your team and CI, you can also run `git_sqlite.py hydrate --quiet` as a pre-build step—see ready-to-use examples for **.NET (MSBuild), Java (Maven & Gradle), Node.js, Make, IDEs, and CI/CD** in [`docs/integrations.md`](docs/integrations.md).
 
@@ -166,6 +166,10 @@ python git_sqlite.py hydrate [files...]
 
 # Verify tracked .db files are valid binary SQLite (useful for CI / pre-build checks)
 python git_sqlite.py check [files...]
+
+# Validate the databases stored in Git: they must load (UNIQUE / NOT NULL / CHECK),
+# have no foreign key violations, and be canonical. Use it in CI on pull requests.
+python git_sqlite.py verify [--staged | --rev REV] [--no-foreign-keys] [files...]
 ```
 
 ---

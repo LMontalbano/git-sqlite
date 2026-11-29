@@ -14,11 +14,28 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT_DIR))
 
 import git_sqlite  # noqa: E402
+
+
+def _has_fts_and_rtree() -> bool:
+    conn = sqlite3.connect(":memory:")
+    try:
+        conn.execute("CREATE VIRTUAL TABLE a USING fts5(x)")
+        conn.execute("CREATE VIRTUAL TABLE b USING fts4(x)")
+        conn.execute("CREATE VIRTUAL TABLE c USING rtree(id, x0, x1)")
+        return True
+    except sqlite3.OperationalError:
+        return False
+    finally:
+        conn.close()
+
+
+HAS_FTS_AND_RTREE = _has_fts_and_rtree()
 
 
 def run_cmd(
@@ -261,6 +278,117 @@ class TestCanonicalDumpLoad(unittest.TestCase):
             finally:
                 conn2.close()
 
+    def test_tables_and_indexes_whose_name_starts_with_sqlite_are_kept(self) -> None:
+        # Only the reserved "sqlite_" prefix is internal; "sqlitex" is a user table.
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            """
+            CREATE TABLE sqlitex (id INTEGER PRIMARY KEY, v TEXT);
+            CREATE TABLE sqlite3_cache (k TEXT PRIMARY KEY, v TEXT);
+            CREATE INDEX sqlitex_idx ON sqlitex(v);
+            INSERT INTO sqlitex VALUES (1, 'keep me');
+            INSERT INTO sqlite3_cache VALUES ('a', 'b');
+            ANALYZE;
+            """
+        )
+        sql = git_sqlite._dump_connection(conn)
+        conn.close()
+
+        self.assertIn("'keep me'", sql)
+        self.assertIn('INSERT INTO "sqlite3_cache"', sql)
+        self.assertIn("CREATE INDEX sqlitex_idx", sql)
+        self.assertNotIn("sqlite_stat1", sql)
+        self.assertEqual(git_sqlite.canonicalize_sql(sql), sql)
+
+    def _assert_virtual_tables_roundtrip(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.executescript(
+            """
+            CREATE VIRTUAL TABLE docs USING fts5(title, body);
+            INSERT INTO docs (rowid, title, body) VALUES (7, 'a', 'hello world');
+            INSERT INTO docs (rowid, title, body) VALUES (3, 'b', 'multi' || char(10) || 'line');
+            CREATE TABLE src (id INTEGER PRIMARY KEY, body TEXT);
+            INSERT INTO src VALUES (1, 'external one'), (2, 'external two');
+            CREATE VIRTUAL TABLE src_fts USING fts5(body, content='src', content_rowid='id');
+            INSERT INTO src_fts (src_fts) VALUES ('rebuild');
+            CREATE VIRTUAL TABLE notes USING fts4(body);
+            INSERT INTO notes (docid, body) VALUES (5, 'four');
+            CREATE VIRTUAL TABLE boxes USING rtree(id, minx, maxx);
+            INSERT INTO boxes VALUES (9, 1.5, 2.5);
+            """
+        )
+        sql = git_sqlite._dump_connection(conn)
+        conn.close()
+
+        # Shadow tables are rebuilt by their virtual table, never dumped
+        for shadow in ("docs_data", "docs_config", "notes_segments", "boxes_node"):
+            self.assertNotIn(f"TABLE: {shadow}", sql)
+        self.assertEqual(git_sqlite.canonicalize_sql(sql), sql)
+
+        rebuilt = sqlite3.connect(":memory:")
+        try:
+            git_sqlite._execute_sql_fast(rebuilt, sql, is_memory=True)
+            self.assertEqual(rebuilt.execute("SELECT rowid FROM docs WHERE docs MATCH 'hello'").fetchall(), [(7,)])
+            self.assertEqual(rebuilt.execute("SELECT rowid FROM docs WHERE docs MATCH 'line'").fetchall(), [(3,)])
+            self.assertEqual(rebuilt.execute("SELECT rowid FROM src_fts WHERE src_fts MATCH 'two'").fetchall(), [(2,)])
+            self.assertEqual(rebuilt.execute("SELECT docid FROM notes WHERE notes MATCH 'four'").fetchall(), [(5,)])
+            self.assertEqual(rebuilt.execute("SELECT id FROM boxes WHERE minx < 2").fetchall(), [(9,)])
+        finally:
+            rebuilt.close()
+
+    @unittest.skipUnless(HAS_FTS_AND_RTREE, "SQLite build lacks FTS4/FTS5/R*Tree")
+    def test_virtual_tables_fts_and_rtree_roundtrip(self) -> None:
+        self._assert_virtual_tables_roundtrip()
+
+    @unittest.skipUnless(HAS_FTS_AND_RTREE, "SQLite build lacks FTS4/FTS5/R*Tree")
+    def test_virtual_tables_roundtrip_on_sqlite_without_table_list_pragma(self) -> None:
+        with mock.patch.object(git_sqlite.sqlite3, "sqlite_version_info", (3, 30, 0)):
+            self._assert_virtual_tables_roundtrip()
+
+    @unittest.skipUnless(HAS_FTS_AND_RTREE, "SQLite build lacks FTS4/FTS5/R*Tree")
+    def test_contentless_fts_is_rejected_with_a_clear_error(self) -> None:
+        conn = sqlite3.connect(":memory:")
+        conn.execute("CREATE VIRTUAL TABLE idx USING fts5(body, content='')")
+        with self.assertRaisesRegex(ValueError, "Contentless"):
+            git_sqlite._dump_connection(conn)
+        conn.close()
+
+
+class TestVerifyBlob(unittest.TestCase):
+    BASE = (
+        "CREATE TABLE parents (id INTEGER PRIMARY KEY);\n"
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT UNIQUE, "
+        "parent_id INTEGER REFERENCES parents(id));\n"
+        "INSERT INTO parents VALUES (1);\n"
+    )
+
+    def _canonical(self, extra: str) -> bytes:
+        return git_sqlite.canonicalize_sql(self.BASE + extra).encode("utf-8")
+
+    def test_valid_canonical_blob_has_no_problem(self) -> None:
+        blob = self._canonical("INSERT INTO users VALUES (1, 'a@x', 1);\n")
+        self.assertEqual(git_sqlite.verify_sql_blob(blob), [])
+
+    def test_unique_violation_is_reported(self) -> None:
+        blob = self._canonical("INSERT INTO users VALUES (1, 'a@x', 1);\n").replace(
+            b"PRAGMA foreign_keys = ON;", b'INSERT INTO "users" VALUES (2, \'a@x\', 1);\nPRAGMA foreign_keys = ON;'
+        )
+        problems = git_sqlite.verify_sql_blob(blob)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("UNIQUE", problems[0])
+
+    def test_foreign_key_violation_is_reported_unless_disabled(self) -> None:
+        blob = self._canonical("INSERT INTO users VALUES (1, 'a@x', 99);\n")
+        problems = git_sqlite.verify_sql_blob(blob)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("foreign key", problems[0])
+        self.assertEqual(git_sqlite.verify_sql_blob(blob, check_foreign_keys=False), [])
+
+    def test_conflict_markers_binary_and_non_canonical_are_reported(self) -> None:
+        self.assertIn("conflict", git_sqlite.verify_sql_blob(b"<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> b\n")[0])
+        self.assertIn("binary", git_sqlite.verify_sql_blob(git_sqlite.SQLITE_MAGIC + b"\x00" * 100)[0])
+        self.assertIn("canonical", git_sqlite.verify_sql_blob(self.BASE.encode("utf-8"))[0])
+
 
 class TestGitFilterModeEndToEnd(unittest.TestCase):
     def _setup_repo(self, repo: Path) -> None:
@@ -422,6 +550,69 @@ class TestGitFilterModeEndToEnd(unittest.TestCase):
             # Working tree must remain completely clean after hydration
             status = run_cmd(["git", "status", "--porcelain"], cwd=repo).stdout.strip()
             self.assertEqual(status, "")
+
+    def test_text_clean_merge_producing_invalid_db_is_blocked(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo = Path(tmpdir)
+            self._setup_repo(repo)
+            script = repo / "tools" / "git-sqlite" / "git_sqlite.py"
+
+            db_path = repo / "app.db"
+            create_sample_db(db_path)
+            run_cmd(["git", "add", "."], cwd=repo)
+            run_cmd(["git", "commit", "-m", "Base DB"], cwd=repo)
+
+            def set_email(user_id: int, email: str) -> None:
+                conn = sqlite3.connect(str(db_path))
+                conn.execute("UPDATE users SET email = ? WHERE id = ?", (email, user_id))
+                conn.commit()
+                conn.close()
+
+            # Each branch edits a different (non-adjacent) row -> clean text merge,
+            # but both set the same UNIQUE email -> the merged database cannot exist.
+            run_cmd(["git", "checkout", "-b", "branch-a"], cwd=repo)
+            set_email(1, "dup@example.com")
+            run_cmd(["git", "commit", "-am", "a"], cwd=repo)
+            run_cmd(["git", "checkout", "main"], cwd=repo)
+            run_cmd(["git", "checkout", "-b", "branch-b"], cwd=repo)
+            set_email(3, "dup@example.com")
+            run_cmd(["git", "commit", "-am", "b"], cwd=repo)
+            head_before = run_cmd(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip()
+
+            # pre-merge-commit hook MUST refuse to record the merge commit
+            merge_res = run_cmd(["git", "merge", "--no-edit", "branch-a"], cwd=repo, check=False)
+            self.assertNotEqual(merge_res.returncode, 0)
+            self.assertIn("UNIQUE", merge_res.stderr)
+            self.assertEqual(run_cmd(["git", "rev-parse", "HEAD"], cwd=repo).stdout.strip(), head_before)
+
+            # The repository MUST stay usable (the clean filter no longer fails)
+            self.assertEqual(run_cmd(["git", "status", "--porcelain"], cwd=repo, check=False).returncode, 0)
+            self.assertEqual(run_cmd(["git", "diff", "HEAD"], cwd=repo, check=False).returncode, 0)
+
+            # A plain `git commit` of the broken result is refused too (pre-commit hook)
+            commit_res = run_cmd(["git", "commit", "--no-edit"], cwd=repo, check=False)
+            self.assertNotEqual(commit_res.returncode, 0)
+
+            # Fix the SQL like any source file, then commit -> merge recorded & hydrated
+            text = db_path.read_text(encoding="utf-8")
+            fixed = text.replace(
+                "VALUES (3, 'Charlie', 'dup@example.com')", "VALUES (3, 'Charlie', 'charlie@example.com')"
+            )
+            self.assertNotEqual(text, fixed)
+            db_path.write_text(fixed, encoding="utf-8", newline="\n")
+            run_cmd(["git", "add", "app.db"], cwd=repo)
+            run_cmd(["git", "commit", "--no-edit"], cwd=repo)
+            self.assertTrue(git_sqlite.is_sqlite_binary(db_path.read_bytes()))
+            self.assertEqual(run_cmd(["git", "status", "--porcelain"], cwd=repo).stdout.strip(), "")
+            self.assertEqual(run_cmd([sys.executable, str(script), "verify"], cwd=repo).returncode, 0)
+
+            # CI safety net: a merge recorded without hooks (--no-verify, or on the
+            # Git host) is caught by `verify` on the resulting revision
+            run_cmd(["git", "checkout", "-b", "branch-c", head_before], cwd=repo)
+            run_cmd(["git", "merge", "--no-verify", "--no-edit", "branch-a"], cwd=repo, check=False)
+            verify_res = run_cmd([sys.executable, str(script), "verify"], cwd=repo, check=False)
+            self.assertNotEqual(verify_res.returncode, 0)
+            self.assertIn("UNIQUE", verify_res.stderr)
 
     def test_existing_repo_migration_and_legacy_commit_checkout(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
