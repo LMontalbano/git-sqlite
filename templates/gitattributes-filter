@@ -1,5 +1,5 @@
-# Mode recommandé : "filter" (comme un fichier .cs dans les PR GitHub / GitLab / Azure DevOps)
-# Git stocke un dump SQL canonique déterministe, tandis que le disque garde un vrai fichier .db binaire.
+# Recommended mode: "filter" (source-code-like diffs, blame & auto-merges in GitHub/GitLab/Bitbucket/Azure DevOps PRs)
+# Git stores a deterministic canonical SQL dump, while your working directory keeps a genuine binary SQLite .db file.
 *.db filter=sqlite diff merge -text
 *.sqlite filter=sqlite diff merge -text
 *.sqlite3 filter=sqlite diff merge -text

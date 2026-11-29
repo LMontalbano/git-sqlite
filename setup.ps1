@@ -1,8 +1,8 @@
 ﻿<#
 .SYNOPSIS
-    Installe et configure git-sqlite dans un dépôt Git (Windows / PowerShell).
+    Installs and configures git-sqlite in a Git repository (Windows / PowerShell).
 .EXAMPLE
-    .\setup.ps1 -RepoPath C:\Projets\MonAppDotNet -CopyIntoRepo -Renormalize
+    .\setup.ps1 -RepoPath C:\Projects\MyApp -CopyIntoRepo -Renormalize
 #>
 param(
     [ValidateSet("filter", "binary")]
@@ -21,7 +21,7 @@ if (-not $python) {
     $python = Get-Command py -ErrorAction SilentlyContinue
 }
 if (-not $python) {
-    Write-Error "Python 3 est requis (aucune dépendance externe nécessaire)."
+    Write-Error "Python 3 is required (standard library only, no external dependencies)."
     exit 1
 }
 

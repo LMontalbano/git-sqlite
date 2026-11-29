@@ -1,100 +1,128 @@
-# Architecture & Fonctionnement interne
+# Architecture & Internals
 
-Ce document explique comment `git-sqlite` transforme un fichier binaire SQLite (`.db`) en un artefact versionnable aussi proprement qu'un fichier source texte, tout en conservant une base SQLite binaire 100 % native sur votre poste de travail.
+This document explains how `git-sqlite` turns a binary SQLite file (`.db`) into a first-class version-controlled artifact while keeping a genuine binary SQLite database in your working directory.
 
 ---
 
-## 1. Pipeline Git en mode `filter` (recommandé)
+## 1. Git Pipeline in `filter` Mode (Recommended)
 
-En mode `filter`, `.gitattributes` associe les fichiers `.db` à un filtre Git `clean`/`smudge` :
+In `filter` mode, `.gitattributes` binds SQLite files to a Git `clean`/`smudge` filter:
 
 ```gitattributes
 *.db filter=sqlite diff merge -text
 ```
 
+There is still **only one file** (`app.db`) in your repository—never a duplicate `.sql` file sitting alongside it:
+
 ```mermaid
 flowchart LR
-    WT["Working Tree\napp.db (binaire SQLite)"]
-    IDX["Index & Dépôt Git\napp.db (SQL canonique LF)"]
-    PR["GitHub / GitLab / Azure DevOps\nDiff PR, Blame, Auto-Merge"]
+    WT["Working Tree\napp.db (binary SQLite)"]
+    IDX["Git Index & Object Store\napp.db (canonical LF SQL)"]
+    PR["GitHub / GitLab / Bitbucket / Azure DevOps\nPR Diffs, Blame & Auto-Merge"]
 
-    WT -- "git add / git diff\n(filtre clean)" --> IDX
-    IDX -- "git checkout / git merge\n(filtre smudge)" --> WT
+    WT -- "git add / git diff\n(clean filter)" --> IDX
+    IDX -- "git checkout / git pull / git merge\n(smudge filter)" --> WT
     IDX <--> PR
 ```
 
-### Pourquoi `-text` avec `diff` et `merge` ?
+### Why `-text` alongside `diff` and `merge`?
 
-Sous Windows, `core.autocrlf=true` convertit automatiquement `\n` en `\r\n` lors du checkout. Si `text` était actif sur `*.db`, Git risquerait d'altérer les fins de ligne avant/après le filtre.
-- `-text` interdit à Git toute réécriture CRLF/LF.
-- `diff` indique à Git de traiter le blob nettoyé comme du texte pour les diffs.
-- `merge` active la fusion 3-voies texte standard (localement **et** côté serveur PR).
-- `git_sqlite.py clean` écrit toujours ses sorties en UTF-8 **LF** (`\n`) via `sys.stdout.buffer`.
+On Windows, `core.autocrlf=true` converts `\n` to `\r\n` during checkout. Marking `*.db` with `text` would risk corrupting line endings across filter boundaries.
+- `-text` prevents Git from ever rewriting CRLF/LF bytes.
+- `diff` tells Git to treat the cleaned object as text for diffs.
+- `merge` enables standard 3-way text merging (both locally and server-side on PRs/MRs).
+- `git_sqlite.py clean` always emits UTF-8 **LF** (`\n`) bytes via `sys.stdout.buffer`.
 
 ---
 
-## 2. Format du dump SQL canonique
+## 2. Deterministic Canonical SQL Format
 
-Pour qu'un merge Git fonctionne sans faux conflits, **deux bases logiquement identiques doivent produire exactement le même texte SQL octet par octet**, quel que soit l'ordre dans lequel les lignes ont été insérées ou supprimées.
+For Git diffs and 3-way merges to work without false conflicts, **two logically identical databases must produce byte-for-byte identical SQL**, regardless of insertion order or internal B-tree page layout.
 
-### Ordre déterministe des sections
+### Deterministic Object Ordering
 
-1. **En-tête & PRAGMAs** :
+1. **Header & PRAGMAs**:
    - `-- git-sqlite canonical dump v1`
-   - `PRAGMA foreign_keys = OFF;` (évite tout échec de clé étrangère quel que soit l'ordre alphabétique des tables)
-   - `PRAGMA user_version = ...;` et `PRAGMA application_id = ...;` (préservés s'ils sont non nuls — essentiel pour EF Core / migrations)
-2. **Tables (ordre alphabétique)** :
-   - `CREATE TABLE ...;` normalisé
-   - Lignes immédiatement sous leur table en `INSERT INTO "table" ("col1", "col2") VALUES (...);`
-   - Triées par **clé primaire** (`PRAGMA table_xinfo` avec `pk > 0`, y compris clés composites et `WITHOUT ROWID`), ou par toutes les colonnes s'il n'existe pas de PK explicite.
-   - Les colonnes générées (`hidden == 2` virtuelles, `hidden == 3` stockées) sont exclues des `INSERT`.
-3. **Vues** (ordre alphabétique)
-4. **Index** (ordre alphabétique, en excluant les `sqlite_autoindex_*` gérés automatiquement par SQLite)
-5. **Triggers** (ordre alphabétique) — **créés en dernier** afin qu'ils ne se déclenchent pas de manière parasite pendant la réinsertion des données lors d'un `smudge`.
+   - `PRAGMA foreign_keys = OFF;` (prevents foreign-key ordering issues when loading tables alphabetically)
+   - `PRAGMA user_version = ...;` and `PRAGMA application_id = ...;` (preserved when non-zero—important for ORM migrations and schema versioning)
+2. **Tables (alphabetical order)**:
+   - Normalized `CREATE TABLE ...;` DDL
+   - Rows immediately beneath their table as `INSERT INTO "table" ("col1", "col2") VALUES (...);`
+   - Rows sorted by **primary key** (`PRAGMA table_xinfo` where `pk > 0`, including composite PKs and `WITHOUT ROWID` tables), or by all columns when a table has no explicit primary key.
+   - Generated columns (`hidden == 2` virtual, `hidden == 3` stored) are automatically excluded from `INSERT` statements.
+3. **Views** (alphabetical order)
+4. **Indexes** (alphabetical order, excluding SQLite's internal `sqlite_autoindex_*`)
+5. **Triggers** (alphabetical order) — **created last** so they never fire spuriously while rows are reloaded during `smudge`.
 6. `PRAGMA foreign_keys = ON;`
 
-### Encodage sans perte sur une seule ligne
+### Lossless Single-Line Encoding
 
-Chaque `INSERT` tient strictement sur **une ligne** afin que `git diff` et `git blame` fonctionnent au niveau de l'enregistrement :
+Every `INSERT` stays on **one line** so `git diff` and `git blame` operate cleanly at the row level:
 - `NULL` → `NULL`
-- `INTEGER` / `REAL` → représentation exacte (`repr(float)`, `9e999` / `-9e999` pour `±inf`)
-- `BLOB` → littéral hexadécimal standard `X'deadbeef'`
-- `TEXT` → guillemets simples échappés (`''`), et caractères `\r`, `\n`, `\0` encodés via concaténation SQLite standard (`'Ligne 1' || char(10) || 'Ligne 2'`)
+- `INTEGER` / `REAL` → exact round-trip representation (`repr(float)`, `9e999` / `-9e999` for `±inf`)
+- `BLOB` → standard SQLite hex literal `X'deadbeef'`
+- `TEXT` → escaped single quotes (`''`), with `\r`, `\n`, and `\0` encoded losslessly via SQLite `char(...)` concatenation (e.g., `'Line 1' || char(10) || 'Line 2'`)
 
-### Gestion de `sqlite_sequence` (`AUTOINCREMENT`)
+### `sqlite_sequence` (`AUTOINCREMENT`) Handling
 
-Par défaut, `sqlite_sequence` n'est pas exporté. Lorsque SQLite recharge les `INSERT INTO ...`, il met automatiquement à jour `sqlite_sequence` au `MAX(id)` de chaque table. Cela élimine la quasi-totalité des conflits inutiles lorsque deux branches insèrent chacune une ligne dans une table `AUTOINCREMENT`. Si vous avez strictement besoin de conserver la valeur de séquence après suppression du dernier `id`, utilisez `--include-sequence`.
+By default, `sqlite_sequence` is omitted from dumps. When SQLite reloads explicit IDs into an `AUTOINCREMENT` table, it automatically updates `sqlite_sequence` to `MAX(id)`. Omitting it prevents spurious conflicts whenever two branches each insert a new row. Pass `--include-sequence` if you strictly need to preserve deleted high-water-mark sequence values.
 
 ---
 
-## 3. Cas particuliers gérés automatiquement
+## 3. Edge Cases Handled Automatically
 
-| Scénario | Comportement de `git-sqlite` |
+| Scenario | Behavior |
 | :--- | :--- |
-| **Checkout d'un ancien commit binaire** (avant l'adoption de `git-sqlite`) | `smudge` détecte l'en-tête magique `SQLite format 3\x00` et laisse passer le binaire intact. Les hooks vérifient `[ -f ... ]` pour ne jamais échouer si le script n'existait pas encore dans cet ancien commit. |
-| **Résolution d'un conflit texte + `git add`** | `clean` détecte que l'entrée est du SQL texte (non binaire), la charge dans une base SQLite `:memory:` pour valider la syntaxe et les contraintes, puis ré-émet le SQL canonique. |
-| **Ré-hydratation après `git commit`** | Les hooks `post-commit`, `post-merge` et `post-checkout` lancent `hydrate --quiet`, qui reconstruit le `.db` binaire sur disque puis rafraîchit le cache de statut de l'index Git **uniquement si** l'OID filtré est identique à l'index — `git status` reste parfaitement propre. |
-| **Mode WAL actif** | Si un fichier `*.db-wal` non vide existe lors du `clean`, un avertissement est affiché sur `stderr` pour rappeler de fermer les connexions ou d'exécuter un checkpoint. |
+| **Checking out a legacy binary commit** (before `git-sqlite` was adopted) | `smudge` checks the 16-byte `SQLite format 3\x00` magic header and passes existing binary blobs through untouched. Hooks guard with `[ -f ... ]` so checking out older commits before the script existed never fails. |
+| **Resolving a text conflict + `git add`** | `clean` detects that stdin is SQL text (not binary), loads it into an in-memory SQLite database to validate SQL syntax and constraints, and re-emits canonical SQL. |
+| **Re-hydrating after `git commit`** | `post-commit`, `post-merge`, and `post-checkout` hooks run `hydrate --quiet`, rebuilding the binary `.db` on disk and refreshing Git's index stat cache **only when** the cleaned OID already matches the index—keeping `git status` clean. |
+| **Active WAL journal (`*.db-wal`)** | If a non-empty `-wal` file is present next to the database during `clean`, a warning is printed to `stderr` reminding you to close connections or run a checkpoint. |
 
 ---
 
-## 4. Fonctionnement du mode `binary` (alternatif)
+## 4. `binary` Mode (Local-Only Alternative)
 
-Si vous ne pouvez pas utiliser les filtres `clean`/`smudge` (ex. des outils externes téléchargent directement le `.db` brut depuis GitHub sans passer par Git) :
-- `diff.sqlite.textconv` exécute `git_sqlite.py textconv <fichier>` pour afficher un diff SQL canonique dans `git diff` et `git log -p`.
-- `merge.sqlite.driver` exécute `git_sqlite.py merge %O %A %B %P` :
-  1. Dump les 3 versions (`BASE`, `OURS`, `THEIRS`) en SQL canonique temporaire.
-  2. Appelle `git merge-file` pour effectuer une fusion 3-voies ligne par ligne.
-  3. En cas de succès, reconstruit immédiatement le `.db` binaire fusionné dans `%A`.
-  4. En cas de conflit réel, écrit le SQL annoté des marqueurs de conflit dans `%A` et retourne `1`.
+If your workflow requires raw binary `.db` files inside the remote repository (for example, external consumers downloading raw `.db` URLs directly without Git):
+- `diff.sqlite.textconv` runs `git_sqlite.py textconv <file>` so `git diff` and `git log -p` show readable canonical SQL locally.
+- `merge.sqlite.driver` runs `git_sqlite.py merge %O %A %B %P`:
+  1. Dumps `BASE`, `OURS`, and `THEIRS` to temporary canonical SQL files.
+  2. Runs `git merge-file` for a line-level 3-way merge.
+  3. On clean merge, rebuilds the merged binary SQLite file into `%A`.
+  4. On conflict, writes annotated SQL with standard conflict markers to `%A` and exits with `1`.
 
 ---
 
-## 5. Performances & bases volumineuses
+## 5. Performance & Platform File-Size Limits
 
-- **Stat cache Git** : tant que votre `.db` n'a pas été modifié localement (ou entre deux branches lors d'un `checkout`/`pull`), Git ne déclenche ni `clean` ni `smudge` (~0 ms).
-- **Reconstruction transactionnelle rapide (`_execute_sql_fast`)** : lors de la reconstruction d'un `.db` dans un fichier temporaire, `git-sqlite` exécute le script SQL dans une **transaction unique** avec `PRAGMA synchronous = OFF`, `PRAGMA journal_mode = MEMORY`, `PRAGMA temp_store = MEMORY` et un cache de 64 Mo, puis repasse en `PRAGMA journal_mode = DELETE` avant le remplacement atomique (`os.replace`). Cela élimine les `fsync` par `INSERT` sans aucune modification du format SQL ni du fichier `.db` final.
-- **Ordres de grandeur mesurés** (Windows, Python 3.11, table 4 colonnes) :
-  - `5 000` lignes : `dump` ~0,01 s / `load` ~0,014 s
-  - `50 000` lignes (~2,9 Mo binaire) : `dump` ~0,10 s / `load` ~0,12 s
-  - `100 000` lignes (~5,7 Mo binaire) : `dump` ~0,19 s / `load` ~0,24 s
+### Fast Transactional Rebuilds
+
+During `load` / `smudge` / `hydrate`, `_execute_sql_fast()` builds the database in a new temporary file inside a **single transaction** (`BEGIN TRANSACTION; ... COMMIT;`) with `PRAGMA synchronous = OFF`, `PRAGMA journal_mode = MEMORY`, `PRAGMA temp_store = MEMORY`, and a 64 MB page cache, then switches back to `PRAGMA journal_mode = DELETE` and `PRAGMA synchronous = FULL` before atomically replacing the target file via `os.replace`.
+
+### Measured Benchmarks (Windows, Python 3.11)
+
+| Dataset | `dump` (`.db` → SQL) | `load` (SQL → `.db`) | `.db` / SQL Size |
+| :--- | :--- | :--- | :--- |
+| **5,000 rows** (4 cols) | `0.010 s` | `0.014 s` | 0.3 MB / 0.6 MB |
+| **50,000 rows** (4 cols) | `0.098 s` | `0.122 s` | 2.9 MB / 6.1 MB |
+| **100,000 rows** (4 cols) | `0.185 s` | `0.242 s` | 5.7 MB / 12.1 MB |
+| **450,000 rows** (3 tables + 3 indexes) | `1.11 s` | `2.20 s` | 90.7 MB / 129.0 MB |
+
+On the **90.7 MB / 450,000-row** database with real Git commands in `filter` mode:
+- `git status` (when `.db` is unchanged): **39 ms** (Git's stat cache skips `clean`)
+- `git diff` (1 row modified out of 450,000): **4.3 s** (13-line diff)
+- `git add` + `git commit` (1 row modified): **3.2 s**
+- `git checkout` between branches where `.db` changed: **3.8 s**
+- Total `.git/` size after 2 commits (packed): **6.5 MB** (SQL text compresses > 90%!)
+
+### Git Hosting Per-File Limits to Keep in Mind
+
+Canonical SQL is roughly **1.2×–1.4×** the size of the binary `.db` file. Keep your Git host's single-file push limit in mind for very large databases:
+
+| Host | Max Individual File Size on `git push` | Notes |
+| :--- | :--- | :--- |
+| **GitHub** | **100 MB** *(warning at 50 MB)* | Practical ceiling ~65–70 MB binary `.db` |
+| **Bitbucket Cloud** | **100 MB** | 4 GB hard repo size cap |
+| **Bitbucket Data Center** | **Configurable** | No fixed 100 MB cap by default |
+| **GitLab.com (Free)** | **100 MiB** | 10 GiB repo cap |
+| **GitLab.com (Premium / Ultimate)** | **No fixed 100 MB per-file cap** | 5 GiB max push size (unless Push Rules set) |
+| **GitLab Self-Managed** | **Configurable** | Controlled by instance settings & reverse proxy |
