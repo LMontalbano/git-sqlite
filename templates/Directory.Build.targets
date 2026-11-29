@@ -1,0 +1,29 @@
+<Project>
+  <!--
+    Intégration optionnelle .NET / Visual Studio / Rider (Directory.Build.targets).
+    Placez ce fichier à la racine de votre solution .NET (à côté du .sln).
+    Avant chaque build, vérifie que les fichiers .db du dépôt sont bien hydratés
+    en binaire SQLite (utile si un développeur vient de cloner le dépôt sans avoir
+    encore exécuté le script de setup).
+  -->
+  <PropertyGroup>
+    <GitSqliteScript>$(MSBuildThisFileDirectory)tools\git-sqlite\git_sqlite.py</GitSqliteScript>
+    <GitSqlitePython Condition="'$(GitSqlitePython)' == '' AND '$(OS)' == 'Windows_NT'">python</GitSqlitePython>
+    <GitSqlitePython Condition="'$(GitSqlitePython)' == '' AND '$(OS)' != 'Windows_NT'">python3</GitSqlitePython>
+    <!-- Passez à true pour hydrater automatiquement les .db au build au lieu d'échouer -->
+    <GitSqliteAutoHydrate Condition="'$(GitSqliteAutoHydrate)' == ''">true</GitSqliteAutoHydrate>
+  </PropertyGroup>
+
+  <Target Name="GitSqliteEnsureHydrated" BeforeTargets="BeforeBuild" Condition="Exists('$(GitSqliteScript)')">
+    <Exec
+      Condition="'$(GitSqliteAutoHydrate)' == 'true'"
+      Command="$(GitSqlitePython) &quot;$(GitSqliteScript)&quot; hydrate --quiet"
+      WorkingDirectory="$(MSBuildThisFileDirectory)"
+      ContinueOnError="false" />
+    <Exec
+      Condition="'$(GitSqliteAutoHydrate)' != 'true'"
+      Command="$(GitSqlitePython) &quot;$(GitSqliteScript)&quot; check --quiet"
+      WorkingDirectory="$(MSBuildThisFileDirectory)"
+      ContinueOnError="false" />
+  </Target>
+</Project>

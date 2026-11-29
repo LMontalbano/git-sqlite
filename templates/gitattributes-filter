@@ -1,0 +1,5 @@
+# Mode recommandé : "filter" (comme un fichier .cs dans les PR GitHub / GitLab / Azure DevOps)
+# Git stocke un dump SQL canonique déterministe, tandis que le disque garde un vrai fichier .db binaire.
+*.db filter=sqlite diff merge -text
+*.sqlite filter=sqlite diff merge -text
+*.sqlite3 filter=sqlite diff merge -text

@@ -1,0 +1,4 @@
+# Mode alternatif : "binary" (Git garde le .db binaire, diff et merge 3-voies en local uniquement)
+*.db diff=sqlite merge=sqlite -text
+*.sqlite diff=sqlite merge=sqlite -text
+*.sqlite3 diff=sqlite merge=sqlite -text
