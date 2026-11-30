@@ -75,12 +75,29 @@ git commit
 ```
 
 What happens automatically:
-1. **`git add app.db`** triggers the `clean` filter, which loads your resolved SQL into an in-memory SQLite database to **validate syntax and constraints** (duplicate primary keys, missing commas, invalid SQL are caught immediately!).
-2. **`git commit`** records the merge commit, and the `post-commit` hook runs `hydrate --quiet`—immediately turning `app.db` back into a genuine binary SQLite file while keeping `git status` clean.
+1. **`git add app.db`** triggers the `clean` filter, which loads your resolved SQL into an in-memory SQLite database and stores it in canonical form. If the SQL is invalid (duplicate primary keys, missing commas, ...), it prints an error and stores the text as-is, so `git status` and `git diff` keep working.
+2. **`git commit`** first runs the `pre-commit` hook (`verify --staged`), which **refuses the commit** if a staged database does not load or has foreign key violations. Otherwise it records the merge commit, and the `post-commit` hook runs `hydrate --quiet`—immediately turning `app.db` back into a genuine binary SQLite file while keeping `git status` clean.
 
 ---
 
-## Case 3: Conflicts in `binary` Mode
+## Case 3: Clean Text Merge, Invalid Database
+
+Git merges SQL as text, so two branches can merge without any conflict marker and still produce a database that cannot exist—for example both branches give the same `UNIQUE` email to two different users, or one branch deletes a row the other branch references.
+
+- **Locally**, the `pre-merge-commit` hook runs `verify --staged` and refuses to record the merge commit:
+
+  ```text
+  $ git merge feature/x
+  [git-sqlite] INVALID app.db: does not load into SQLite: UNIQUE constraint failed: users.email
+  Not committing merge; use 'git commit' to complete the merge.
+  ```
+
+  `app.db` then contains the merged SQL text: fix the offending row in your editor, then `git add app.db` and `git commit` (or `git merge --abort`).
+- **On your Git host** (merge button of a PR/MR), no hook runs. Add `python tools/git-sqlite/git_sqlite.py verify` to the CI of your pull requests—see [`integrations.md`](integrations.md#cicd-pipelines)—and make it a required check.
+
+---
+
+## Case 4: Conflicts in `binary` Mode
 
 If you use `--mode binary`, the custom 3-way merge driver also writes readable SQL with conflict markers into `app.db`. After resolving the markers in your editor, run:
 

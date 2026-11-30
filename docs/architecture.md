@@ -55,6 +55,8 @@ For Git diffs and 3-way merges to work without false conflicts, **two logically 
 5. **Triggers** (alphabetical order) — **created last** so they never fire spuriously while rows are reloaded during `smudge`.
 6. `PRAGMA foreign_keys = ON;`
 
+Only SQLite's reserved `sqlite_` prefix (`sqlite_sequence`, `sqlite_stat1`, ...) is treated as internal: a user table such as `sqlitex` is dumped normally.
+
 ### Lossless Single-Line Encoding
 
 Every `INSERT` stays on **one line** so `git diff` and `git blame` operate cleanly at the row level:
@@ -74,7 +76,9 @@ By default, `sqlite_sequence` is omitted from dumps. When SQLite reloads explici
 | Scenario | Behavior |
 | :--- | :--- |
 | **Checking out a legacy binary commit** (before `git-sqlite` was adopted) | `smudge` checks the 16-byte `SQLite format 3\x00` magic header and passes existing binary blobs through untouched. Hooks guard with `[ -f ... ]` so checking out older commits before the script existed never fails. |
-| **Resolving a text conflict + `git add`** | `clean` detects that stdin is SQL text (not binary), loads it into an in-memory SQLite database to validate SQL syntax and constraints, and re-emits canonical SQL. |
+| **Resolving a text conflict + `git add`** | `clean` detects that stdin is SQL text (not binary), loads it into an in-memory SQLite database, and re-emits canonical SQL. Invalid SQL is reported on `stderr` and stored as-is (a failing clean filter would break `git status` for the whole repository). |
+| **Invalid database in a commit or merge** | `pre-commit` and `pre-merge-commit` hooks run `verify --staged`: the staged SQL must load (`UNIQUE`, `NOT NULL`, `CHECK`), have no `PRAGMA foreign_key_check` violations, and be canonical. Run `verify` in CI to cover merges made on the Git host. |
+| **Virtual tables (FTS3/4/5, R\*Tree)** | Shadow tables (`docs_data`, `rt_node`, ...) are never dumped; the virtual table's logical rows are dumped instead (`INSERT INTO docs (rowid, ...)`), so reloading rebuilds the index. External-content FTS tables are supported; contentless FTS tables (`content=''`) are rejected with an explicit error because their text cannot be read back. |
 | **Re-hydrating after `git commit`** | `post-commit`, `post-merge`, and `post-checkout` hooks run `hydrate --quiet`, rebuilding the binary `.db` on disk and refreshing Git's index stat cache **only when** the cleaned OID already matches the index—keeping `git status` clean. |
 | **Active WAL journal (`*.db-wal`)** | If a non-empty `-wal` file is present next to the database during `clean`, a warning is printed to `stderr` reminding you to close connections or run a checkpoint. |
 

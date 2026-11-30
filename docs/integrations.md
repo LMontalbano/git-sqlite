@@ -129,7 +129,14 @@ PRAGMA wal_checkpoint(TRUNCATE);
 
 ## CI/CD Pipelines
 
-In CI pipelines that only build and test (no commits), you do not need to configure Git filters—simply run `hydrate` after checkout:
+In CI pipelines that only build and test (no commits), you do not need to configure Git filters—simply run `hydrate` after checkout.
+
+On pull requests, also run `verify`: it checks the databases of the checked-out revision (the PR merge result) and fails when a text-clean merge produced an invalid database (duplicate `UNIQUE` values, broken foreign keys). Make it a required check so the merge button cannot land such a database:
+
+```yaml
+- name: Verify SQLite databases stored in Git
+  run: python tools/git-sqlite/git_sqlite.py verify
+```
 
 ### GitHub Actions
 

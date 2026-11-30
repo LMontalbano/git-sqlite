@@ -32,11 +32,16 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 
 SQLITE_MAGIC = b"SQLite format 3\x00"
 DUMP_HEADER = "-- git-sqlite canonical dump v1"
+DB_EXTENSIONS = {".db", ".sqlite", ".sqlite3"}
 CONFLICT_MARKER_RE = re.compile(rb"^(?:<{7}(?: |$)|={7}\r?$|>{7}(?: |$))", re.MULTILINE)
 EXPLICIT_TX_RE = re.compile(
     r"^\s*BEGIN(?:\s+(?:DEFERRED|IMMEDIATE|EXCLUSIVE))?(?:\s+TRANSACTION)?\s*;",
     re.IGNORECASE | re.MULTILINE,
 )
+VIRTUAL_TABLE_RE = re.compile(
+    r"^\s*CREATE\s+VIRTUAL\s+TABLE\b.*?\bUSING\s+(\w+)", re.IGNORECASE | re.DOTALL
+)
+CONTENTLESS_FTS_RE = re.compile(r"\bcontent\s*=\s*(?:''|\"\")", re.IGNORECASE)
 
 
 # ---------------------------------------------------------------------------
@@ -145,6 +150,85 @@ def _get_table_columns_and_pk(conn: sqlite3.Connection, table_name: str) -> Tupl
     return insertable, pk_cols
 
 
+def _find_shadow_tables(
+    conn: sqlite3.Connection, tables: Sequence[Tuple[str, str]]
+) -> set:
+    """
+    Return the names of the shadow tables owned by virtual tables
+    (FTS3/4/5, R*Tree, ...). Uses PRAGMA table_list (SQLite >= 3.37), falling
+    back to re-creating each virtual table in a scratch in-memory database and
+    recording which extra tables it creates.
+    """
+    virtual = [(name, sql) for name, sql in tables if VIRTUAL_TABLE_RE.match(sql)]
+    if not virtual:
+        return set()
+
+    # Older SQLite versions silently ignore unknown PRAGMAs, so check the version.
+    if sqlite3.sqlite_version_info >= (3, 37, 0):
+        try:
+            rows = conn.execute("PRAGMA main.table_list").fetchall()
+            return {row[1] for row in rows if row[2] == "shadow"}
+        except sqlite3.DatabaseError:
+            pass
+
+    shadows: set = set()
+    for _, vt_sql in virtual:
+        probe = sqlite3.connect(":memory:")
+        try:
+            probe.execute(vt_sql)
+            created = probe.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+            shadows.update(name for (name,) in created)
+        except sqlite3.DatabaseError:
+            pass  # Module unavailable: nothing we can learn here
+        finally:
+            probe.close()
+    return shadows - {name for name, _ in virtual}
+
+
+def _dump_virtual_table_rows(
+    conn: sqlite3.Connection, table_name: str, table_sql: str, out: List[str]
+) -> None:
+    """
+    Dump the logical rows of a virtual table as INSERT statements (ordered by
+    rowid) so reloading rebuilds its index deterministically.
+    """
+    match = VIRTUAL_TABLE_RE.match(table_sql)
+    module = match.group(1).lower() if match else ""
+
+    if module.startswith("fts") and CONTENTLESS_FTS_RE.search(table_sql):
+        raise ValueError(
+            f"Contentless full-text table {table_name!r} (content='') is not supported: "
+            f"its indexed text cannot be read back, so it cannot be stored as SQL."
+        )
+
+    q_table = quote_ident(table_name)
+    cols = [
+        row[1]
+        for row in conn.execute(f"PRAGMA table_xinfo({q_table})").fetchall()
+        if row[6] == 0
+    ]
+    # R*Tree's first column already *is* the rowid; other modules expose it apart.
+    if not module.startswith("rtree"):
+        cols = ["rowid", *cols]
+    if not cols:
+        return
+
+    col_list = ", ".join(c if c == "rowid" else quote_ident(c) for c in cols)
+    cursor = conn.execute(f"SELECT {col_list} FROM {q_table} ORDER BY rowid")
+    prefix = f"INSERT INTO {q_table} ({col_list}) VALUES ("
+    first_batch = True
+    while True:
+        rows = cursor.fetchmany(5000)
+        if not rows:
+            break
+        if first_batch:
+            out.append("")
+            first_batch = False
+        out.extend(f"{prefix}{', '.join(format_sql_value(v) for v in row)});" for row in rows)
+
+
 def _dump_connection(conn: sqlite3.Connection, include_sequence: bool = False) -> str:
     """Dump an open SQLite connection into canonical, deterministic SQL text."""
     out: List[str] = [DUMP_HEADER]
@@ -166,19 +250,26 @@ def _dump_connection(conn: sqlite3.Connection, include_sequence: bool = False) -
         FROM sqlite_master
         WHERE type = 'table'
           AND sql IS NOT NULL
-          AND name NOT LIKE 'sqlite_%'
+          AND lower(substr(name, 1, 7)) <> 'sqlite_'
         ORDER BY name ASC
         """
     ).fetchall()
 
+    shadow_tables = _find_shadow_tables(conn, tables)
+
     for table_name, table_sql in tables:
+        # Shadow tables (e.g. FTS5 docs_data, R*Tree rt_node) are created and
+        # filled by their virtual table: dumping them would break the reload.
+        if table_name in shadow_tables:
+            continue
+
         out.append("-- ============================================================================")
         out.append(f"-- TABLE: {table_name}")
         out.append("-- ============================================================================")
         out.append(_normalize_ddl(table_sql))
 
-        # Skip virtual table shadow tables or non-insertable virtual tables gracefully
-        if re.match(r"^\s*CREATE\s+VIRTUAL\s+TABLE\b", table_sql, flags=re.IGNORECASE):
+        if VIRTUAL_TABLE_RE.match(table_sql):
+            _dump_virtual_table_rows(conn, table_name, table_sql, out)
             out.append("")
             continue
 
@@ -262,7 +353,7 @@ def _dump_connection(conn: sqlite3.Connection, include_sequence: bool = False) -
         FROM sqlite_master
         WHERE type = 'index'
           AND sql IS NOT NULL
-          AND name NOT LIKE 'sqlite_%'
+          AND lower(substr(name, 1, 7)) <> 'sqlite_'
         ORDER BY name ASC
         """
     ).fetchall()
@@ -468,7 +559,16 @@ def cmd_clean(args: argparse.Namespace) -> int:
             )
 
     if is_sqlite_binary(data):
-        sql_text = dump_db_bytes(data, include_sequence=args.include_sequence)
+        try:
+            sql_text = dump_db_bytes(data, include_sequence=args.include_sequence)
+        except Exception as exc:
+            # Same policy as below: keep Git usable, let `verify` block the commit.
+            sys.stderr.write(
+                f"[git-sqlite] ERROR: cannot dump {args.file or 'stdin'} to SQL ({exc}); "
+                f"storing the binary file as-is. Commits are blocked by `git_sqlite.py verify`.\n"
+            )
+            sys.stdout.buffer.write(data)
+            return 0
         sys.stdout.buffer.write(sql_text.encode("utf-8"))
         return 0
 
@@ -478,14 +578,24 @@ def cmd_clean(args: argparse.Namespace) -> int:
         sys.stdout.buffer.write(data.replace(b"\r\n", b"\n"))
         return 0
 
+    sql_in: Optional[str] = None
     try:
         sql_in = data.decode("utf-8")
         canonical = canonicalize_sql(sql_in, include_sequence=args.include_sequence)
         sys.stdout.buffer.write(canonical.encode("utf-8"))
         return 0
     except Exception as exc:
-        sys.stderr.write(f"[git-sqlite] ERROR in clean filter ({args.file or 'stdin'}): {exc}\n")
-        return 1
+        # Never fail here: a failing clean filter breaks `git status`, `git diff`
+        # and `git stash` for the whole repository. Invalid content is stored
+        # as-is and rejected at commit time by `verify` (pre-commit hooks / CI).
+        sys.stderr.write(
+            f"[git-sqlite] ERROR: {args.file or 'stdin'} is not a valid SQLite database "
+            f"or SQL dump ({exc}). Fix it before committing (commits are blocked by "
+            f"`git_sqlite.py verify`).\n"
+        )
+        # Normalize line endings of text only; keep unknown binary content intact.
+        sys.stdout.buffer.write(data.replace(b"\r\n", b"\n") if sql_in is not None else data)
+        return 0
 
 
 def cmd_smudge(args: argparse.Namespace) -> int:
@@ -516,7 +626,8 @@ def cmd_smudge(args: argparse.Namespace) -> int:
     except Exception as exc:
         sys.stderr.write(
             f"[git-sqlite] WARNING in smudge filter ({args.file or 'stdin'}): "
-            f"could not build binary DB ({exc}); passing content through as-is.\n"
+            f"could not build binary DB ({exc}); passing content through as-is. "
+            f"Fix the SQL in this file, then `git add` it.\n"
         )
         sys.stdout.buffer.write(data)
         return 0
@@ -615,14 +726,13 @@ def _find_tracked_db_files(repo_root: Path) -> List[Path]:
         capture_output=True,
         check=True,
     )
-    exts = {".db", ".sqlite", ".sqlite3"}
     paths: List[Path] = []
     for raw in res.stdout.split(b"\x00"):
         if not raw:
             continue
         rel = raw.decode("utf-8", errors="surrogateescape")
         p = repo_root / rel
-        if p.suffix.lower() in exts and p.exists():
+        if p.suffix.lower() in DB_EXTENSIONS and p.exists():
             paths.append(p)
     return paths
 
@@ -746,6 +856,126 @@ def cmd_check(args: argparse.Namespace) -> int:
     return 0
 
 
+def verify_sql_blob(
+    data: bytes, include_sequence: bool = False, check_foreign_keys: bool = True
+) -> List[str]:
+    """
+    Validate a database blob as stored in Git (canonical SQL in filter mode).
+    Returns a list of human-readable problems (empty when the blob is valid).
+    """
+    if not data:
+        return []
+    if is_sqlite_binary(data):
+        return [
+            "stored as a raw binary SQLite file instead of canonical SQL "
+            "(re-stage it with `git add --renormalize .` once git-sqlite is installed)"
+        ]
+    if has_conflict_markers(data):
+        return ["contains unresolved merge conflict markers"]
+    try:
+        sql_text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return ["is neither a binary SQLite database nor UTF-8 SQL text"]
+
+    conn = sqlite3.connect(":memory:")
+    try:
+        try:
+            _execute_sql_fast(conn, sql_text, is_memory=True)
+        except Exception as exc:
+            return [f"does not load into SQLite: {exc}"]
+
+        problems: List[str] = []
+        if check_foreign_keys:
+            violations = conn.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                details = ", ".join(
+                    f"{table} rowid {rowid} -> {parent}" for table, rowid, parent, _ in violations[:5]
+                )
+                more = f" (+{len(violations) - 5} more)" if len(violations) > 5 else ""
+                problems.append(
+                    f"{len(violations)} foreign key violation(s): {details}{more}"
+                )
+        if not problems and _dump_connection(conn, include_sequence=include_sequence) != sql_text:
+            problems.append(
+                "is not in canonical git-sqlite form "
+                "(re-stage it with `git add` while git-sqlite is installed)"
+            )
+        return problems
+    finally:
+        conn.close()
+
+
+def cmd_verify(args: argparse.Namespace) -> int:
+    """
+    Validate the database blobs stored in Git: either the staged ones
+    (pre-commit / pre-merge-commit hooks) or those of a revision (CI).
+    Catches merges that are clean as text but produce an invalid database
+    (duplicate UNIQUE values, broken foreign keys, ...).
+    """
+    repo_root = _get_git_root()
+    if not repo_root:
+        sys.stderr.write("[git-sqlite] Not inside a Git repository.\n")
+        return 1
+
+    def git_bytes(*git_args: str) -> subprocess.CompletedProcess:
+        return subprocess.run(["git", *git_args], cwd=str(repo_root), capture_output=True)
+
+    if args.files:
+        paths = []
+        for f in args.files:
+            try:
+                paths.append(Path(f).resolve().relative_to(repo_root.resolve()).as_posix())
+            except ValueError:
+                sys.stderr.write(f"[git-sqlite] {f} is outside the repository.\n")
+                return 1
+    else:
+        if args.staged:
+            if git_bytes("rev-parse", "--verify", "-q", "HEAD").returncode == 0:
+                listing = git_bytes("diff", "--cached", "--name-only", "-z", "--diff-filter=ACMR", "HEAD")
+            else:
+                listing = git_bytes("ls-files", "-z")
+        else:
+            listing = git_bytes("ls-tree", "-r", "-z", "--name-only", args.rev)
+        if listing.returncode != 0:
+            sys.stderr.write(listing.stderr.decode("utf-8", errors="replace"))
+            return 1
+        paths = [
+            raw.decode("utf-8", errors="surrogateescape")
+            for raw in listing.stdout.split(b"\x00")
+            if raw and Path(raw.decode("utf-8", errors="surrogateescape")).suffix.lower() in DB_EXTENSIONS
+        ]
+
+    invalid = 0
+    for rel in paths:
+        spec = f":{rel}" if args.staged else f"{args.rev}:{rel}"
+        blob = git_bytes("cat-file", "blob", spec)
+        if blob.returncode != 0:
+            continue  # Not staged / not present in that revision
+        problems = verify_sql_blob(
+            blob.stdout,
+            include_sequence=args.include_sequence,
+            check_foreign_keys=not args.no_foreign_keys,
+        )
+        if problems:
+            invalid += 1
+            for problem in problems:
+                sys.stderr.write(f"[git-sqlite] INVALID {rel}: {problem}\n")
+
+    if invalid:
+        where = "staged" if args.staged else f"in {args.rev}"
+        sys.stderr.write(f"[git-sqlite] {invalid} database file(s) {where} are invalid.\n")
+        if args.staged:
+            sys.stderr.write(
+                "[git-sqlite] Commit blocked. Edit the SQL in the file(s) above, `git add` them "
+                "and commit again (during a merge you can also run `git merge --abort`).\n"
+            )
+        return 1
+
+    if not args.quiet:
+        print(f"[git-sqlite] OK ({len(paths)} database file(s) verified).")
+    return 0
+
+
 def cmd_dump(args: argparse.Namespace) -> int:
     """Standalone dump: .db -> canonical SQL."""
     sql_text = dump_db_file(Path(args.input), include_sequence=args.include_sequence)
@@ -811,12 +1041,13 @@ def _ensure_lines_in_file(path: Path, header_comment: str, lines: Sequence[str])
     return True
 
 
-def _install_git_hook(git_dir: Path, hook_name: str, command: str) -> None:
+def _install_git_hook(
+    git_dir: Path, hook_name: str, command: str, marker: str = "# git-sqlite-auto-hydrate"
+) -> None:
     """Install or append an idempotent hook snippet in .git/hooks/<hook_name>."""
     hooks_dir = git_dir / "hooks"
     hooks_dir.mkdir(parents=True, exist_ok=True)
     hook_path = hooks_dir / hook_name
-    marker = "# git-sqlite-auto-hydrate"
 
     snippet = f"\n{marker}\n{command}\n"
     if hook_path.exists():
@@ -894,9 +1125,18 @@ def cmd_install(args: argparse.Namespace) -> int:
         for hook_name in ("post-commit", "post-merge", "post-checkout"):
             _install_git_hook(git_dir, hook_name, hydrate_cmd)
 
+        # Block commits (including automatic merge commits) whose databases do not
+        # load, e.g. a text-clean merge that duplicates a UNIQUE value.
+        verify_cmd = (
+            f'if [ -f "{script_cmd_path}" ]; then {py_cmd} verify --staged --quiet || exit 1; fi'
+        )
+        for hook_name in ("pre-commit", "pre-merge-commit"):
+            _install_git_hook(git_dir, hook_name, verify_cmd, marker="# git-sqlite-verify")
+
         print(f"[git-sqlite] Installed 'filter' mode in {repo_root}")
         print("  - Git stores canonical SQL text (PR diffs, blame & auto-merges work natively)")
         print("  - Working tree keeps genuine binary SQLite .db files")
+        print("  - Commits with invalid databases are blocked (pre-commit / pre-merge-commit hooks)")
 
     elif args.mode == "binary":
         _run_git(["config", "diff.sqlite.textconv", f"{py_cmd} textconv"], cwd=repo_root)
@@ -980,6 +1220,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_check.add_argument("files", nargs="*", help="Specific .db files (default: all tracked .db files)")
     p_check.add_argument("--quiet", "-q", action="store_true", help="Suppress informational output")
     p_check.set_defaults(func=cmd_check)
+
+    p_verify = sub.add_parser(
+        "verify",
+        help="Validate database blobs stored in Git (staged, or in a revision for CI)",
+    )
+    p_verify.add_argument("files", nargs="*", help="Specific .db files (default: all tracked/staged .db files)")
+    target = p_verify.add_mutually_exclusive_group()
+    target.add_argument("--staged", action="store_true", help="Check the staged versions (used by commit hooks)")
+    target.add_argument("--rev", default="HEAD", help="Revision to check (default: HEAD)")
+    p_verify.add_argument(
+        "--no-foreign-keys", action="store_true", help="Do not report foreign key violations"
+    )
+    p_verify.add_argument("--quiet", "-q", action="store_true", help="Suppress informational output")
+    p_verify.set_defaults(func=cmd_verify)
 
     p_dump = sub.add_parser("dump", help="Dump a .db file to canonical SQL")
     p_dump.add_argument("input", help="Input .db file")
